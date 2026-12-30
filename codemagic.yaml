@@ -9,6 +9,7 @@ workflows:
       - name: Generate Novedia App Icon
         script: |
           [ -f Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png ] || swift scripts/generate_icon.swift
+          sips -s format png -z 1024 1024 Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png --out Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
       - name: Install XcodeGen
         script: |
           command -v xcodegen >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen

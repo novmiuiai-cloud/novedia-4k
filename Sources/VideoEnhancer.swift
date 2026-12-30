@@ -798,7 +798,7 @@ final class VideoEnhancer: @unchecked Sendable {
 
         let gradeProfile = await analyzeVideoProfile(asset: asset, durationSec: durationSec)
         let limiterCubeDim = 33
-        let limiterCubeData: Data? = isHDR ? nil : Self.makeChromaLimiterCubeData(
+        let limiterCubeData = Self.makeChromaLimiterCubeData(
             dimension: limiterCubeDim,
             knee: gradeProfile.limiterKnee,
             strength: gradeProfile.limiterStrength

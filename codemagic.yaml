@@ -1,0 +1,36 @@
+workflows:
+  novedia4k-unsigned-ipa:
+    name: Build Novedia 4K IPA (Unsigned)
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Generate Novedia App Icon
+        script: |
+          [ -f Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png ] || swift scripts/generate_icon.swift
+      - name: Install XcodeGen
+        script: |
+          command -v xcodegen >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+      - name: Generate Xcode project
+        script: |
+          xcodegen generate
+      - name: Build Unsigned App
+        script: |
+          xcodebuild \
+            -project Novedia4K.xcodeproj \
+            -scheme Novedia4K \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY=""
+      - name: Package IPA
+        script: |
+          rm -rf Payload Novedia4K.ipa
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/Novedia4K.app Payload/
+          zip -r Novedia4K.ipa Payload
+    artifacts:
+      - Novedia4K.ipa

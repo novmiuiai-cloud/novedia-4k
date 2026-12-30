@@ -1,0 +1,29 @@
+name: Novedia4K
+options:
+  bundleIdPrefix: com.novmiui
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  Novedia4K:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.novmiui.novedia4k
+        PRODUCT_NAME: Novedia4K
+        INFOPLIST_KEY_CFBundleDisplayName: "Novedia 4K"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MARKETING_VERSION: "4.5"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait"
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: "Required to read full-resolution original 4K videos without iOS re-compression."
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Required to save enhanced videos to your Photos library."
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO

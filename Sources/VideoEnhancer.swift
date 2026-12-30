@@ -7,67 +7,21 @@ import CoreText
 import ImageIO
 import Metal
 import UIKit
+import VideoToolbox
 
 
-enum OutputVideoCodec: String, CaseIterable, Identifiable, Sendable {
-    case h264AntiLag = "h264"
-    case hevcMax = "hevc"
+enum VideoDynamicRange: Sendable {
+    case sdr
+    case hdrHLG
+    case hdrPQ
 
-    var id: String { rawValue }
-    static let storageKey = "novedia4k_output_video_codec"
+    var isHDR: Bool { self != .sdr }
 
-    static var saved: OutputVideoCodec {
-        if let raw = UserDefaults.standard.string(forKey: storageKey),
-           let parsed = OutputVideoCodec(rawValue: raw) {
-            return parsed
-        }
-        return .hevcMax
-    }
-
-    var title: String {
+    var logLabel: String {
         switch self {
-        case .h264AntiLag: return "H.264 Anti-Lag"
-        case .hevcMax: return "HEVC 4K Max"
-        }
-    }
-
-    var shortLabel: String {
-        switch self {
-        case .h264AntiLag: return "H.264"
-        case .hevcMax: return "HEVC"
-        }
-    }
-
-    var subtitle: String {
-        switch self {
-        case .h264AntiLag:
-            return "Smooth TikTok playback • 18-26 Mbps • 0.5s GOP"
-        case .hevcMax:
-            return "Native 4K 1:1 quality • Up to 28 Mbps • Max detail (Recommended)"
-        }
-    }
-
-    var avCodecType: AVVideoCodecType {
-        switch self {
-        case .h264AntiLag: return .h264
-        case .hevcMax: return .hevc
-        }
-    }
-
-    var targetCeilingBps: Int {
-        switch self {
-        case .h264AntiLag: return 26_000_000
-        case .hevcMax: return 28_000_000
-        }
-    }
-
-    func targetCeilingBps(forShortSide shortSide: Int) -> Int {
-        let isAbove1080p = shortSide > 1080
-        switch self {
-        case .h264AntiLag:
-            return isAbove1080p ? 26_000_000 : 18_000_000
-        case .hevcMax:
-            return isAbove1080p ? 28_000_000 : 24_000_000
+        case .sdr: return "SDR"
+        case .hdrHLG: return "HDR10 HLG"
+        case .hdrPQ: return "HDR10 PQ"
         }
     }
 }
@@ -79,6 +33,7 @@ struct VideoMetadata: Sendable {
     let height: Int
     let durationSec: Double
     let fps: Double
+    let dynamicRange: VideoDynamicRange
 }
 
 struct AdaptiveGradeProfile: Sendable {
@@ -252,6 +207,41 @@ final class VideoEnhancer: @unchecked Sendable {
         lifecycleObservers.removeAll()
         endBackgroundTaskIfNeeded()
         UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    private func makeHDRCIContext() -> CIContext {
+        var options: [CIContextOption: Any] = [
+            .cacheIntermediates: false,
+            .workingFormat: CIFormat.RGBAh
+        ]
+        if let cs = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020) {
+            options[.workingColorSpace] = cs
+        }
+        if let device = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: device, options: options)
+        }
+        return CIContext(options: options)
+    }
+
+    private func detectDynamicRange(for videoTrack: AVAssetTrack) async -> VideoDynamicRange {
+        guard let formatDescs = try? await videoTrack.load(.formatDescriptions) else {
+            return .sdr
+        }
+        var detected: VideoDynamicRange = .sdr
+        for desc in formatDescs {
+            if let exts = CMFormatDescriptionGetExtensions(desc) as? [String: Any] {
+                let transfer = exts[kCVImageBufferTransferFunctionKey as String] as? String
+                let primaries = exts[kCVImageBufferColorPrimariesKey as String] as? String
+                if transfer == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String) {
+                    return .hdrHLG
+                } else if transfer == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String) {
+                    return .hdrPQ
+                } else if primaries == (kCVImageBufferColorPrimaries_ITU_R_2020 as String) {
+                    detected = .hdrHLG
+                }
+            }
+        }
+        return detected
     }
 
     private static func novediaMetadataItems() -> [AVMetadataItem] {
@@ -574,6 +564,7 @@ final class VideoEnhancer: @unchecked Sendable {
         let duration = try await asset.load(.duration)
         let durSec = max(CMTimeGetSeconds(duration), 0.1)
         let nominalFPS = Double(try await videoTrack.load(.nominalFrameRate))
+        let dynamicRange = await detectDynamicRange(for: videoTrack)
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let bytes = (attrs?[.size] as? NSNumber)?.doubleValue ?? 0
         return VideoMetadata(
@@ -582,7 +573,8 @@ final class VideoEnhancer: @unchecked Sendable {
             width: w,
             height: h,
             durationSec: durSec,
-            fps: nominalFPS > 0 ? nominalFPS : 30.0
+            fps: nominalFPS > 0 ? nominalFPS : 30.0,
+            dynamicRange: dynamicRange
         )
     }
 
@@ -604,7 +596,7 @@ final class VideoEnhancer: @unchecked Sendable {
         }
     }
 
-    private func makeWatermarkImage(resolutionScale: CGFloat = 1.0) -> CIImage? {
+    private func makeWatermarkImage(resolutionScale: CGFloat = 1.0, isHDR: Bool = false) -> CIImage? {
         let fontSize: CGFloat = (10.0 * max(1.0, resolutionScale)).rounded()
         let font = CTFontCreateWithName("HelveticaNeue" as CFString, fontSize, nil)
         let attrs: [NSAttributedString.Key: Any] = [
@@ -624,7 +616,7 @@ final class VideoEnhancer: @unchecked Sendable {
         let width = max(2, Int((textWidth + pad * 2).rounded(.up)))
         let height = max(2, Int((textHeight + pad * 2).rounded(.up)))
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace = (isHDR ? CGColorSpace(name: CGColorSpace.sRGB) : nil) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
         guard let ctx = CGContext(
             data: nil,
@@ -648,6 +640,9 @@ final class VideoEnhancer: @unchecked Sendable {
         CTLineDraw(line, ctx)
 
         guard let cgImg = ctx.makeImage() else { return nil }
+        if isHDR {
+            return CIImage(cgImage: cgImg)
+        }
         return CIImage(cgImage: cgImg, options: [.colorSpace: NSNull()])
     }
 
@@ -750,7 +745,6 @@ final class VideoEnhancer: @unchecked Sendable {
     func enhance(
         inputURL: URL,
         outputURL: URL,
-        codec: OutputVideoCodec = .hevcMax,
         onProgress: @escaping @Sendable (Double, Int, Int) -> Void,
         onLog: @escaping @Sendable (String) -> Void
     ) async throws {
@@ -791,25 +785,27 @@ final class VideoEnhancer: @unchecked Sendable {
         let resScale = max(1.0, Float(targetShortSide) / 1080.0)
         let needsScale = (scaleFactor < 0.9999)
 
-        let ceilingBps = codec.targetCeilingBps(forShortSide: targetShortSide)
+        let dynamicRange = await detectDynamicRange(for: videoTrack)
+        let isHDR = dynamicRange.isHDR
+
+        let ceilingBps = (targetShortSide > 1080) ? 28_000_000 : 24_000_000
         let maxBudgetBps = Int((95.0 * 8.0 * 1024.0 * 1024.0) / durationSec)
         let targetBitrate = min(ceilingBps, max(4_000_000, maxBudgetBps))
         let effectiveFPS = min(60.0, max(24.0, nominalFPS > 0 ? nominalFPS : 30.0))
-        let gopSeconds: Double = (codec == .h264AntiLag) ? 0.5 : 1.0
-        let gopLabel: String = (codec == .h264AntiLag) ? "0.5s" : "1s"
+        let gopSeconds: Double = 1.0
         let gopKeyFrameInterval = max(12, Int((effectiveFPS * gopSeconds).rounded()))
-        let watermarkCI = makeWatermarkImage(resolutionScale: CGFloat(resScale))
+        let watermarkCI = makeWatermarkImage(resolutionScale: CGFloat(resScale), isHDR: isHDR)
 
         let gradeProfile = await analyzeVideoProfile(asset: asset, durationSec: durationSec)
         let limiterCubeDim = 33
-        let limiterCubeData = Self.makeChromaLimiterCubeData(
+        let limiterCubeData: Data? = isHDR ? nil : Self.makeChromaLimiterCubeData(
             dimension: limiterCubeDim,
             knee: gradeProfile.limiterKnee,
             strength: gradeProfile.limiterStrength
         )
 
         let scaleTag = needsScale ? "4K Cap" : "1:1"
-        onLog("> Target: \(targetWidth)×\(targetHeight) (\(scaleTag)) • \(codec.shortLabel) \(targetBitrate / 1_000_000) Mbps • GOP \(gopLabel)")
+        onLog("> Target: \(targetWidth)×\(targetHeight) (\(scaleTag) • \(dynamicRange.logLabel)) • HEVC \(targetBitrate / 1_000_000) Mbps • GOP 1s")
         onLog("> Engine: Metal GPU [OK]")
         onLog(gradeProfile.terminalLogLine)
         onLog("> Audio: \(audioTrack != nil ? "AAC 192kbps Stereo [SYNC]" : "No Audio")")
@@ -823,33 +819,57 @@ final class VideoEnhancer: @unchecked Sendable {
         }
         writer.metadata = Self.novediaMetadataItems()
 
+        let readerPixelFormat: OSType = isHDR
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_32BGRA
+        let writerPixelFormat: OSType = isHDR
+            ? kCVPixelFormatType_64RGBAHalf
+            : kCVPixelFormatType_32BGRA
+
         let readerVideoOutput = AVAssetReaderTrackOutput(
             track: videoTrack,
-            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: readerPixelFormat]
         )
         readerVideoOutput.alwaysCopiesSampleData = false
         reader.add(readerVideoOutput)
 
-        var compressionProps: [String: Any] = [
+        let compressionProps: [String: Any] = [
             AVVideoAverageBitRateKey: targetBitrate,
             AVVideoMaxKeyFrameIntervalKey: gopKeyFrameInterval,
-            AVVideoMaxKeyFrameIntervalDurationKey: gopSeconds
+            AVVideoMaxKeyFrameIntervalDurationKey: gopSeconds,
+            AVVideoExpectedSourceFrameRateKey: max(1, Int(effectiveFPS.rounded())),
+            AVVideoProfileLevelKey: isHDR
+                ? (kVTProfileLevel_HEVC_Main10_AutoLevel as String)
+                : (kVTProfileLevel_HEVC_Main_AutoLevel as String)
         ]
-        if codec == .h264AntiLag {
-            compressionProps[AVVideoProfileLevelKey] = AVVideoProfileLevelH264MainAutoLevel
-            compressionProps[AVVideoAllowFrameReorderingKey] = false
-            compressionProps[AVVideoExpectedSourceFrameRateKey] = max(1, Int(effectiveFPS.rounded()))
-            compressionProps[AVVideoH264EntropyModeKey] = AVVideoH264EntropyModeCABAC
-        }
-        let writerVideoSettings: [String: Any] = [
-            AVVideoCodecKey: codec.avCodecType,
-            AVVideoWidthKey: targetWidth,
-            AVVideoHeightKey: targetHeight,
-            AVVideoColorPropertiesKey: [
+
+        let colorProps: [String: Any]
+        switch dynamicRange {
+        case .sdr:
+            colorProps = [
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
-            ],
+            ]
+        case .hdrHLG:
+            colorProps = [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_2100_HLG,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020
+            ]
+        case .hdrPQ:
+            colorProps = [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_SMPTE_ST_2084_PQ,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020
+            ]
+        }
+
+        let writerVideoSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: targetWidth,
+            AVVideoHeightKey: targetHeight,
+            AVVideoColorPropertiesKey: colorProps,
             AVVideoCompressionPropertiesKey: compressionProps
         ]
         let writerVideoInput = AVAssetWriterInput(mediaType: .video, outputSettings: writerVideoSettings)
@@ -858,7 +878,7 @@ final class VideoEnhancer: @unchecked Sendable {
         writerVideoInput.preferredMediaChunkDuration = CMTime(value: 1, timescale: 5)
 
         let pixelBufferAttrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey as String: writerPixelFormat,
             kCVPixelBufferWidthKey as String: targetWidth,
             kCVPixelBufferHeightKey as String: targetHeight,
             kCVPixelBufferMetalCompatibilityKey as String: true
@@ -907,9 +927,20 @@ final class VideoEnhancer: @unchecked Sendable {
         }
         writer.startSession(atSourceTime: .zero)
 
-        let ciContext = self.ciContext
+        let ciContext = isHDR ? makeHDRCIContext() : self.ciContext
+        let hdrOutColorSpace: CGColorSpace?
+        switch dynamicRange {
+        case .sdr:
+            hdrOutColorSpace = nil
+        case .hdrHLG:
+            hdrOutColorSpace = CGColorSpace(name: CGColorSpace.itur_2100_HLG)
+        case .hdrPQ:
+            hdrOutColorSpace = CGColorSpace(name: CGColorSpace.itur_2100_PQ)
+        }
         let clarityRadius: Float = 14.0 * resScale
         let lumaSharpRadius: Float = 0.90 * (1.0 + (resScale - 1.0) * 0.5)
+        let effectiveClarityIntensity: Float = isHDR ? (gradeProfile.clarityIntensity * 0.65) : gradeProfile.clarityIntensity
+        let effectiveLumaSharpness: Float = isHDR ? (gradeProfile.lumaSharpness * 0.75) : gradeProfile.lumaSharpness
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let group = DispatchGroup()
@@ -946,7 +977,12 @@ final class VideoEnhancer: @unchecked Sendable {
                         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
                               let pool = adaptor.pixelBufferPool else { return }
 
-                        var ciImage = CIImage(cvPixelBuffer: imageBuffer, options: [.colorSpace: NSNull()])
+                        var ciImage: CIImage
+                        if isHDR {
+                            ciImage = CIImage(cvPixelBuffer: imageBuffer)
+                        } else {
+                            ciImage = CIImage(cvPixelBuffer: imageBuffer, options: [.colorSpace: NSNull()])
+                        }
                         if orientation != .up {
                             ciImage = ciImage.oriented(orientation)
                             if ciImage.extent.origin != .zero {
@@ -970,7 +1006,7 @@ final class VideoEnhancer: @unchecked Sendable {
                         let clarity = CIFilter.unsharpMask()
                         clarity.inputImage = ciImage.clampedToExtent()
                         clarity.radius = clarityRadius
-                        clarity.intensity = gradeProfile.clarityIntensity
+                        clarity.intensity = effectiveClarityIntensity
                         if let out = clarity.outputImage?.cropped(to: srcExtent) {
                             ciImage = out
                         }
@@ -978,17 +1014,26 @@ final class VideoEnhancer: @unchecked Sendable {
                         let lumaSharp = CIFilter.sharpenLuminance()
                         lumaSharp.inputImage = ciImage.clampedToExtent()
                         lumaSharp.radius = lumaSharpRadius
-                        lumaSharp.sharpness = gradeProfile.lumaSharpness
+                        lumaSharp.sharpness = effectiveLumaSharpness
                         if let out = lumaSharp.outputImage?.cropped(to: srcExtent) {
                             ciImage = out
                         }
 
-                        ciImage = self.applyAdaptiveHDGrade(
-                            to: ciImage,
-                            profile: gradeProfile,
-                            limiterCubeData: limiterCubeData,
-                            limiterCubeDim: limiterCubeDim
-                        )
+                        if isHDR {
+                            let hdrVib = CIFilter.vibrance()
+                            hdrVib.inputImage = ciImage
+                            hdrVib.amount = min(gradeProfile.vibrance * 0.45, 0.10)
+                            if let out = hdrVib.outputImage {
+                                ciImage = out
+                            }
+                        } else {
+                            ciImage = self.applyAdaptiveHDGrade(
+                                to: ciImage,
+                                profile: gradeProfile,
+                                limiterCubeData: limiterCubeData,
+                                limiterCubeDim: limiterCubeDim
+                            )
+                        }
 
                         if let watermarkCI {
                             ciImage = self.applyDiagonalWatermark(
@@ -1005,7 +1050,15 @@ final class VideoEnhancer: @unchecked Sendable {
                         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPixelBuffer)
                         if let outBuf = outPixelBuffer {
                             let bounds = CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
-                            ciContext.render(ciImage.cropped(to: bounds), to: outBuf, bounds: bounds, colorSpace: nil)
+                            if isHDR {
+                                CVBufferSetAttachment(outBuf, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+                                let tfKey: CFString = (dynamicRange == .hdrPQ)
+                                    ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+                                    : kCVImageBufferTransferFunction_ITU_R_2100_HLG
+                                CVBufferSetAttachment(outBuf, kCVImageBufferTransferFunctionKey, tfKey, .shouldPropagate)
+                                CVBufferSetAttachment(outBuf, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+                            }
+                            ciContext.render(ciImage.cropped(to: bounds), to: outBuf, bounds: bounds, colorSpace: hdrOutColorSpace)
                             adaptor.append(outBuf, withPresentationTime: pts)
                         }
                     }
@@ -1061,7 +1114,7 @@ final class VideoEnhancer: @unchecked Sendable {
 
         let outAttrs = try? FileManager.default.attributesOfItem(atPath: outputURL.path)
         let outMB = ((outAttrs?[.size] as? NSNumber)?.doubleValue ?? 0) / 1_000_000.0
-        onLog(String(format: "> Output: %.1f MB • %@ Complete [OK]", outMB, codec.shortLabel))
+        onLog(String(format: "> Output: %.1f MB • HEVC (%@) Complete [OK]", outMB, dynamicRange.logLabel))
         onProgress(1.0, estTotalFrames, estTotalFrames)
     }
 }

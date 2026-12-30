@@ -232,7 +232,8 @@ enum SilentTailPatcher {
             // True Faststart + Tight DTS Interleaving OQM: ftyp -> moov -> interleaved mdat -> silent mdat
             let prefixBoxes = top.filter { $0.type == "ftyp" }
             let bodyBoxes = top.filter { $0.start != moovInfo.start && $0.type != "ftyp" }
-            let otherBodyBoxes = bodyBoxes.filter { $0.type != "mdat" && $0.type != "free" && $0.type != "wide" }
+            let strippedBoxTypes: Set<String> = ["mdat", "free", "wide", "uuid", "meta", "udta", "c2pa"]
+            let otherBodyBoxes = bodyBoxes.filter { !strippedBoxTypes.contains($0.type) }
             let isHEVC = (moovRaw.range(of: Data("hvc1".utf8)) != nil) || (moovRaw.range(of: Data("hev1".utf8)) != nil)
             var customFtypData: Data? = nil
             if !isHEVC {

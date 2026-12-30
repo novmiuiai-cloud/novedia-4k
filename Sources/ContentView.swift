@@ -302,7 +302,6 @@ struct ContentView: View {
 private struct EnhanceHomeView: View {
     @ObservedObject var zernio: ZernioStore
     @State private var inputFileSizeMB: Double = 0
-    @AppStorage(OutputVideoCodec.storageKey) private var selectedCodecRaw: String = OutputVideoCodec.hevcMax.rawValue
     @State private var activeSheet: ActiveSheet?
     @State private var inputURL: URL?
     @State private var outputURL: URL?
@@ -319,7 +318,6 @@ private struct EnhanceHomeView: View {
     @State private var enhancer = VideoEnhancer()
 
     private var isBusy: Bool { isProcessing || isUploading }
-    private var activeCodec: OutputVideoCodec { OutputVideoCodec(rawValue: selectedCodecRaw) ?? .hevcMax }
     private var canDirectUpload: Bool { zernio.hasAPIKey && zernio.selectedAccount != nil }
 
     var body: some View {
@@ -378,33 +376,6 @@ private struct EnhanceHomeView: View {
                     .disabled(isBusy)
                     .padding(.top, 10)
 
-                    // Codec Checkbox: Checked = H.264 Anti-Lag, Unchecked = HEVC Max
-                    Button {
-                        selectedCodecRaw = (activeCodec == .h264AntiLag)
-                            ? OutputVideoCodec.hevcMax.rawValue
-                            : OutputVideoCodec.h264AntiLag.rawValue
-                    } label: {
-                        HStack(alignment: .center, spacing: 10) {
-                            Text("Fix Lag Novedia Engine")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                            Spacer()
-                            Image(systemName: activeCodec == .h264AntiLag ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: 20))
-                                .foregroundStyle(activeCodec == .h264AntiLag ? .green : .white.opacity(0.45))
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .background(Color.white.opacity(0.05))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14)
-                                .stroke(Color.white.opacity(0.22), lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isBusy)
-
 // Slot Progres & Aksi Statis di Atas Log (Tinggi Terkunci 112pt)
                     ZStack {
                         if isBusy {
@@ -423,7 +394,7 @@ private struct EnhanceHomeView: View {
                                         Text(
                                             isUploading
                                             ? "ZERNIO DIRECT • \(zernio.selectedAccount?.handleLabel ?? "TIKTOK")"
-                                            : "METAL GPU • \(activeCodec.shortLabel)\(totalFrames > 0 ? " • \(currentFrame)/\(totalFrames)" : "")"
+                                            : "METAL GPU • HEVC\(totalFrames > 0 ? " • \(currentFrame)/\(totalFrames)" : "")"
                                         )
                                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                                         .foregroundStyle(.secondary)
@@ -543,7 +514,7 @@ private struct EnhanceHomeView: View {
                                         }
                                     }
                                     HStack {
-                                        Text("Saved ready • \(activeCodec.title)")
+                                        Text("Saved ready • HEVC 4K")
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                         Spacer()
@@ -714,7 +685,7 @@ private struct EnhanceHomeView: View {
                 let mins = Int(meta.durationSec) / 60
                 let secs = Int(meta.durationSec) % 60
                 self.appendLog(String(format: "> Input: %@ (%.1f MB)", meta.fileName, meta.fileSizeMB))
-                self.appendLog("> Video: \(meta.width)×\(meta.height) • \(mins)m\(String(format: "%02d", secs))s")
+                self.appendLog("> Video: \(meta.width)×\(meta.height) • \(meta.dynamicRange.logLabel) • \(mins)m\(String(format: "%02d", secs))s")
                 self.statusTitle = "Ready to enhance"
             }
         } catch {
@@ -733,7 +704,6 @@ private struct EnhanceHomeView: View {
     private func startEnhance(url: URL) {
         let prevOut = outputURL
         let runOQM = true
-        let activeCodec = OutputVideoCodec.saved
         let beforeMB = inputFileSizeMB > 0 ? inputFileSizeMB : fileSizeMB(at: url)
 
         isProcessing = true
@@ -744,7 +714,7 @@ private struct EnhanceHomeView: View {
         outputIsOQM = false
         statusTitle = "Enhancing video (Metal GPU)..."
         appendLog("> --------------------------------")
-        appendLog("> Engine: Metal GPU • \(activeCodec.shortLabel)\(runOQM ? " + OQM" : "")")
+        appendLog("> Engine: Metal GPU • HEVC\(runOQM ? " + OQM" : "")")
 
         if let prevOut = prevOut { try? FileManager.default.removeItem(at: prevOut) }
         let stamp = timestampTag()
@@ -756,7 +726,6 @@ private struct EnhanceHomeView: View {
                 try await enhancer.enhance(
                     inputURL: url,
                     outputURL: stageOut,
-                    codec: activeCodec,
                     onProgress: { p, cur, tot in
                         Task { @MainActor in
                             self.progress = runOQM ? (p * 0.90) : p
@@ -931,10 +900,8 @@ private struct TikTokUploadSheet: View {
     let onSubmit: (String, Date?, Bool, Bool, Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var caption = ""
-    @State private var isAutoFillingCaption = false
-    @State private var hasAutoFilledCaption = false
-    @State private var localCaptionTag: String?
+    private static let defaultCaption = "4k video by novedia.my.id\n\n#novedia #4k #hdr #4k60fps #fyp"
+    @State private var caption = TikTokUploadSheet.defaultCaption
     @State private var isScheduled = false
     @State private var scheduledDate = Date().addingTimeInterval(3600)
     @State private var allowComment = true
@@ -969,25 +936,9 @@ private struct TikTokUploadSheet: View {
                 Section("Video Caption") {
                     TextEditor(text: $caption)
                         .frame(minHeight: 85)
-                    if isAutoFillingCaption {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
-                            Text("Preparing local caption & 5 hashtags...")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else if let tag = localCaptionTag {
-                        Text("Auto-filled on-device • \(tag) • Editable")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("Optional • Up to 2,200 characters (hashtags supported).")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .task {
-                    await autoFillLocalCaption()
+                    Text("Default caption & hashtags ready • Editable (up to 2,200 characters).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section("Publish Schedule") {
@@ -1045,17 +996,4 @@ private struct TikTokUploadSheet: View {
         }
     }
 
-    @MainActor
-    private func autoFillLocalCaption() async {
-        guard !hasAutoFilledCaption else { return }
-        hasAutoFilledCaption = true
-        guard caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        isAutoFillingCaption = true
-        let result = await LocalCaptioner.generateCaption(for: fileURL)
-        if caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            caption = result.formattedText
-            localCaptionTag = result.categoryLabel
-        }
-        isAutoFillingCaption = false
-    }
 }
